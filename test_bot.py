@@ -60,3 +60,39 @@ class Tests(unittest.IsolatedAsyncioTestCase):
                 db.close()
         self.assertEqual(bot.send_photo.await_count, 2)
         self.assertIn('40000 KGS', bot.send_photo.await_args.kwargs['caption'])
+
+
+class LalafoTests(unittest.TestCase):
+    page = 'https://lalafo.kg/kyrgyzstan/apple-iphone'
+    item = dict(id=119265307, title='IPhone 14 Pro, Б/у, 256 ГБ', city='Бишкек',
+                price=19999, old_price=1999, currency='KGS', url='/bishkek/ads/iphone-id-119265307',
+                images=[{'url': '/small.jpg'}, {'is_main': True, 'original_url': '/main.jpg'}],
+                created_time=1700000000)
+
+    @patch('listings.requests.get')
+    def test_page(self, get):
+        from listings import fetch_lalafo
+        data = json.dumps({'props': {'pageProps': {'feed': [self.item, self.item]}}}, ensure_ascii=False)
+        get.return_value.content = f'<script id="__NEXT_DATA__">{data}</script>'.encode()
+        get.return_value.url = self.page
+        ad, = fetch_lalafo(self.page)
+        self.assertIn('Mozilla', get.call_args.kwargs['headers']['User-Agent'])
+        self.assertEqual((ad.id, ad.title, ad.price, ad.currency, ad.city),
+                         (119265307, self.item['title'], 19999, 'KGS', 'Бишкек'))
+        self.assertEqual(ad.url, 'https://lalafo.kg' + self.item['url'])
+        self.assertEqual(ad.photo, 'https://lalafo.kg/main.jpg')
+        self.assertEqual(ad.published, '2023-11-14T22:13:20+00:00')
+
+    def test_other_scripts(self):
+        for prefix in ('', 'window.state = '):
+            html = ('<script id="__NEXT_DATA__">{bad}</script><script>' +
+                    prefix + json.dumps([self.item]) + ';</script>')
+            ad, = parse('lalafo', self.page, html)
+            self.assertEqual(ad.price, 19999)
+
+    def test_missing_data(self):
+        for body, message in [('<html></html>', 'JSON не найден'),
+                              ('<script>{}</script>', 'нет объявлений')]:
+            with self.assertLogs(level='ERROR') as log:
+                self.assertEqual(list(parse('lalafo', self.page, body)), [])
+            self.assertIn(message, log.output[0])

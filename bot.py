@@ -7,17 +7,15 @@ import time
 from contextlib import AsyncExitStack
 from dataclasses import asdict
 from statistics import median
-from urllib.parse import urlsplit
 
 import aiohttp
-from bs4 import BeautifulSoup
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import BufferedInputFile
 from dotenv import load_dotenv
 from telethon import TelegramClient
 
-from listings import Ad, parse, telegram
+from listings import Ad, fetch_lalafo, parse, telegram
 
 
 def database(path):
@@ -78,20 +76,6 @@ async def web(http, source, url):
         response.raise_for_status()
         raw = await response.text()
         base = str(response.url)
-    if source == 'lalafo' and raw.lstrip().startswith('<'):
-        script = BeautifulSoup(raw, 'html.parser').select_one('script#__NEXT_DATA__')
-        if script:
-            state = json.loads(script.get_text())
-            build = state.get('buildId')
-            if build:
-                path = urlsplit(base).path.rstrip('/')
-                endpoint = f'https://lalafo.kg/_next/data/{build}{path}.json'
-                try:
-                    async with http.get(endpoint) as data:
-                        data.raise_for_status()
-                        return list(parse(source, base, await data.text()))
-                except (aiohttp.ClientError, ValueError):
-                    logging.info('Читаю встроенный JSON категории')
     return list(parse(source, base, raw))
 
 
@@ -137,17 +121,8 @@ async def main():
         sources = {}
         page = os.getenv('LALAFO_PAGE')
         lala = os.getenv('LALAFO_JSON_URL')
-        if lala:
-            sources['Lalafo'] = lambda: web(http, 'lalafo', lala)
-        elif page:
-            async def search():
-                try:
-                    return await web(http, 'lalafo', page)
-                except (ValueError, aiohttp.ClientError):
-                    origin = urlsplit(page)
-                    url = f'{origin.scheme}://{origin.netloc}/api/search/v3/feed/search?expand=url&per-page=50&q=iphone'
-                    return await web(http, 'lalafo', url)
-            sources['Lalafo'] = search
+        if page or lala:
+            sources['Lalafo'] = lambda: asyncio.to_thread(fetch_lalafo, page or lala)
         trends = os.getenv('TRENDS_URL')
         if trends:
             sources['Trends'] = lambda: web(http, 'trends', trends)

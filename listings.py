@@ -1,9 +1,11 @@
 import json
+import logging
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from urllib.parse import urljoin, urlsplit
 
+import requests
 from bs4 import BeautifulSoup
 
 STOP = re.compile(r"в\s+залоге|на\s+запчасти|разбит|icloud|чехол|защитное стекло", re.I)
@@ -23,6 +25,8 @@ class Ad:
     url: str
     photo: str
     published: str
+    id: int | str | None = None
+    city: str = ""
 
 
 def stamp(value):
@@ -78,34 +82,97 @@ def rows(data):
                 yield from rows(child)
 
 
+USER_AGENT = ('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 '
+              '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36')
+
+
+def fetch_lalafo(page):
+    try:
+        response = requests.get(page, headers={'User-Agent': USER_AGENT}, timeout=(8, 20))
+        response.raise_for_status()
+    except requests.RequestException as exc:
+        status = f'HTTP {exc.response.status_code}' if exc.response is not None else type(exc).__name__
+        logging.error('Lalafo: не удалось загрузить страницу (%s). Проверьте доступ к сайту.', status)
+        return []
+    return list(parse('lalafo', response.url, response.content.decode('utf-8-sig', errors='replace')))
+
+
+def documents(raw):
+    if not raw.lstrip().startswith('<'):
+        yield json.loads(raw)
+        return
+    soup = BeautifulSoup(raw, 'html.parser')
+    scripts = sorted(soup.find_all('script'), key=lambda tag: tag.get('id') != '__NEXT_DATA__')
+    for script in scripts:
+        text = script.get_text().strip()
+        # Accept a JSON literal or an assignment without executing JavaScript.
+        assignment = re.match(r'(?:(?:var|let|const)\s+)?[\w.$]+\s*=\s*', text)
+        if assignment:
+            text = text[assignment.end():]
+        if text.startswith(('{', '[')):
+            try:
+                yield json.JSONDecoder().raw_decode(text)[0]
+            except (ValueError, RecursionError):
+                continue
+
+
+def card(source, base, item):
+    offer = item.get('offers') or item
+    if isinstance(offer, list):
+        offer = offer[0]
+    if not isinstance(offer, dict):
+        return
+    link = item.get('url') or item.get('link') or offer.get('url')
+    if not isinstance(link, str) or not link.strip():
+        return
+    url = urljoin(base, link)
+    images = item.get('images') or item.get('image') or item.get('photo') or ''
+    if not isinstance(images, list):
+        images = [images]
+    photo = ''
+    for image in sorted(images, key=lambda i: not (isinstance(i, dict) and i.get('is_main'))):
+        if isinstance(image, dict):
+            image = image.get('original_url') or image.get('url') or image.get('thumbnail_url')
+        if isinstance(image, str) and image:
+            photo = urljoin(base, image)
+            break
+    key = source + ':' + str(item.get('id') or url.split('#')[0])
+    published = (item.get('created_time') or item.get('created_at') or item.get('datePublished')
+                 or item.get('published_at') or item.get('created'))
+    ad = normalize(key, str(item.get('title') or item.get('name')), item.get('description'),
+                   offer.get('price'), offer.get('priceCurrency') or item.get('currency'), url,
+                   photo, published)
+    if ad:
+        ad.id = item.get('id')
+        city = item.get('city') or ''
+        if isinstance(city, dict):
+            city = city.get('name') or city.get('value') or ''
+        ad.city = str(city)
+    return ad
+
+
 def parse(source, base, raw):
-    if raw.lstrip().startswith('<'):
-        soup = BeautifulSoup(raw, 'html.parser')
-        data = [json.loads(s.get_text()) for s in soup.select('script[type="application/ld+json"],script#__NEXT_DATA__')]
-    else:
-        data = json.loads(raw)
-    items = list(rows(data))
-    if not items:
-        raise ValueError('Нет карточек с ценой. Проверьте URL и формат выдачи')
-    for item in items:
-        offer = item.get('offers') or item
-        if isinstance(offer, list):
-            offer = offer[0]
-        if not isinstance(offer, dict):
-            continue
-        link = item.get('url') or item.get('link') or offer.get('url')
-        if not isinstance(link, str):
-            continue
-        url = urljoin(base, link)
-        photo = item.get('images') or item.get('image') or item.get('photo') or ''
-        if isinstance(photo, list):
-            photo = photo[0]
-        if isinstance(photo, dict):
-            photo = photo.get('original_url') or photo.get('url') or photo.get('thumbnail_url')
-        key = source + ':' + str(item.get('id') or url.split('#')[0])
-        ad = normalize(key, str(item.get('title') or item.get('name')), item.get('description'),
-                       offer.get('price'), offer.get('priceCurrency') or item.get('currency'), url,
-                       urljoin(base, photo) if isinstance(photo, str) and photo else '',
-                       item.get('created_time') or item.get('created_at') or item.get('datePublished'))
-        if ad:
-            yield ad
+    found_json = found_cards = False
+    seen = set()
+    try:
+        for data in documents(raw):
+            found_json = True
+            for item in rows(data):
+                if not (item.get('url') or item.get('link') or item.get('offers')):
+                    continue
+                found_cards = True
+                try:
+                    ad = card(source, base, item)
+                except (ValueError, OverflowError, OSError, TypeError):
+                    logging.warning('%s: пропущена некорректная карточка', source)
+                    continue
+                if ad and ad.key not in seen:
+                    seen.add(ad.key)
+                    yield ad
+    except (ValueError, RecursionError):
+        logging.error('%s: не удалось разобрать JSON выдачи', source)
+        return
+    if not found_json:
+        logging.error('%s: JSON не найден в __NEXT_DATA__ и других script. Проверьте страницу и доступ к сайту.', source)
+    elif not found_cards:
+        logging.error('%s: JSON найден, но нет объявлений с названием, ценой и ссылкой.', source)
