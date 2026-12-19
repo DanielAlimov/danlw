@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from bot import database, deals, deliver, record, scan, subscribe
+from bot import chat_ids, database, deals, deliver, record, scan, subscribe
 from listings import parse, telegram
 
 
@@ -55,7 +55,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             for _ in range(3):
                 db = database(directory+'/db')
                 record(db, ads()*2)
-                await deliver(db, bot, '1', None, 25, 5)
+                await deliver(db, bot, chat_ids('123'), None, 25, 5)
                 self.assertEqual(db.execute('select count(*) from ads').fetchone()[0], 6)
                 db.close()
         self.assertEqual(bot.send_photo.await_count, 2)
@@ -136,3 +136,19 @@ class MonitoringTests(unittest.IsolatedAsyncioTestCase):
         await handler(SimpleNamespace(message=msg))
         self.assertEqual(submit.call_args.args[0][0].url, 'https://t.me/phones/15')
         client.iter_messages.assert_not_called()
+
+    @patch('bot.asyncio.sleep', new_callable=AsyncMock)
+    async def test_multiple_chats(self, sleep):
+        chats = chat_ids('123, 456,123, ,-10077,')
+        self.assertEqual(chats, ('123', '456', '-10077'))
+        self.assertEqual(chat_ids(' , '), ())
+        bot = AsyncMock()
+        bot.send_photo.side_effect = [None, TimeoutError(), None, None]
+        with tempfile.TemporaryDirectory() as directory:
+            for _ in range(3):
+                db = database(directory+'/db')
+                record(db, ads())
+                await deliver(db, bot, chats, None, 25, 5)
+                db.close()
+        self.assertEqual([c.args[0] for c in bot.send_photo.await_args_list],
+                         ['123', '456', '-10077', '456'])

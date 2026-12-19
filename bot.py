@@ -25,6 +25,8 @@ def database(path):
         CREATE TABLE IF NOT EXISTS ads (
             id TEXT PRIMARY KEY, model TEXT, currency TEXT, price INTEGER,
             seen INTEGER, payload TEXT, sent INTEGER DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS deliveries (
+            ad_id TEXT, chat_id TEXT, PRIMARY KEY(ad_id, chat_id));
         CREATE TABLE IF NOT EXISTS prices (
             id TEXT PRIMARY KEY, model TEXT, currency TEXT, price INTEGER, seen INTEGER);
         CREATE INDEX IF NOT EXISTS price_peers ON prices(model, currency, seen);
@@ -136,15 +138,30 @@ def subscribe(client, channel, submit):
     return on_message
 
 
-async def deliver(db, bot, chat, client, discount, minimum):
+def chat_ids(value):
+    parts = (part.strip() for part in value.split(','))
+    return tuple(dict.fromkeys(part for part in parts if part))
+
+
+async def deliver(db, bot, chats, client, discount, minimum):
     for ad, typical in deals(db, [], discount, minimum):
-        try:
-            await send(bot, chat, client, ad, typical)
-        except Exception as exc:
-            logging.error('Ошибка уведомления: %s', type(exc).__name__)
-            continue
-        with db:
-            db.execute('UPDATE ads SET sent=1 WHERE id=?', (ad.key,))
+        delivered = {row[0] for row in db.execute(
+            'SELECT chat_id FROM deliveries WHERE ad_id=?', (ad.key,))}
+        for chat in chats:
+            if chat in delivered:
+                continue
+            try:
+                await send(bot, chat, client, ad, typical)
+            except Exception as exc:
+                logging.error('Ошибка уведомления: %s', type(exc).__name__)
+                continue
+            with db:
+                db.execute('INSERT INTO deliveries VALUES (?,?)', (ad.key, chat))
+            delivered.add(chat)
+        if delivered.issuperset(chats):
+            with db:
+                db.execute('UPDATE ads SET sent=1 WHERE id=?', (ad.key,))
+                db.execute('DELETE FROM deliveries WHERE ad_id=?', (ad.key,))
         await asyncio.sleep(1)
 
 
@@ -155,8 +172,8 @@ async def main():
     minimum = int(os.getenv('MIN_PEERS', '5'))
     if not (60 <= interval <= 180 and 25 <= discount <= 30 and minimum >= 1):
         raise SystemExit('INTERVAL: 60–180, DISCOUNT: 25–30, MIN_PEERS >= 1')
-    chat = os.getenv('CHAT_ID')
-    if not chat or not os.getenv('BOT_TOKEN'):
+    chats = chat_ids(os.getenv('CHAT_ID', ''))
+    if not chats or not os.getenv('BOT_TOKEN'):
         raise SystemExit('Укажите BOT_TOKEN и CHAT_ID в .env')
     async with AsyncExitStack() as stack:
         bot = await stack.enter_async_context(Bot(os.environ['BOT_TOKEN']))
@@ -192,7 +209,7 @@ async def main():
         async def notifications():
             while True:
                 ready.clear()
-                await deliver(db, bot, chat, client, discount, minimum)
+                await deliver(db, bot, chats, client, discount, minimum)
                 try:
                     await asyncio.wait_for(ready.wait(), timeout=30)
                 except TimeoutError:
