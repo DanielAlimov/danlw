@@ -7,13 +7,14 @@ import time
 from contextlib import AsyncExitStack
 from dataclasses import asdict
 from statistics import median
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 import aiohttp
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import BufferedInputFile
 from dotenv import load_dotenv
-from telethon import TelegramClient
+from telethon import TelegramClient, events
 
 from listings import Ad, fetch_lalafo, parse, telegram
 
@@ -24,21 +25,38 @@ def database(path):
         CREATE TABLE IF NOT EXISTS ads (
             id TEXT PRIMARY KEY, model TEXT, currency TEXT, price INTEGER,
             seen INTEGER, payload TEXT, sent INTEGER DEFAULT 0);
-        CREATE INDEX IF NOT EXISTS peers ON ads(model, currency, seen);
+        CREATE TABLE IF NOT EXISTS prices (
+            id TEXT PRIMARY KEY, model TEXT, currency TEXT, price INTEGER, seen INTEGER);
+        CREATE INDEX IF NOT EXISTS price_peers ON prices(model, currency, seen);
+        INSERT OR IGNORE INTO prices SELECT id, model, currency, price, seen FROM ads;
     """)
     return db
 
 
-def deals(db, batch, discount, minimum):
+def record(db, batch, *, background=False):
     now = int(time.time())
     with db:
-        db.executemany('INSERT OR IGNORE INTO ads VALUES (?,?,?,?,?,?,0)',
-                       [(a.key, a.model, a.currency, a.price, now, json.dumps(asdict(a))) for a in batch])
+        db.executemany("""
+            INSERT INTO prices VALUES (?,?,?,?,?)
+            ON CONFLICT(id) DO UPDATE SET model=excluded.model, currency=excluded.currency,
+                price=excluded.price, seen=excluded.seen
+        """, [(a.key, a.model, a.currency, a.price, now) for a in batch])
+        if not background:
+            db.executemany("""
+                INSERT INTO ads VALUES (?,?,?,?,?,?,0)
+                ON CONFLICT(id) DO UPDATE SET payload=excluded.payload, price=excluded.price
+                WHERE ads.sent=0
+            """, [(a.key, a.model, a.currency, a.price, now, json.dumps(asdict(a))) for a in batch])
+
+
+def deals(db, batch, discount, minimum):
+    now = int(time.time())
+    record(db, batch)
     pending = db.execute('SELECT payload FROM ads WHERE sent=0 AND seen>=?', (now-86400,)).fetchall()
     for payload, in pending:
         ad = Ad(**json.loads(payload))
         prices = [row[0] for row in db.execute(
-            'SELECT price FROM ads WHERE model=? AND currency=? AND id!=? AND seen>=?',
+            'SELECT price FROM prices WHERE model=? AND currency=? AND id!=? AND seen>=?',
             (ad.model, ad.currency, ad.key, now-30*86400))]
         if len(prices) >= minimum:
             typical = median(prices)
@@ -79,21 +97,47 @@ async def web(http, source, url):
     return list(parse(source, base, raw))
 
 
-async def messages(client, channel):
-    return [ad async for msg in client.iter_messages(channel, limit=100)
-            if (ad := telegram(msg, channel))]
+def page_url(base, number):
+    url = urlsplit(base)
+    sort = parse_qsl(os.getenv('LALAFO_SORT', 'sort_by=newest'))
+    keys = {'page', 'sort', 'sort_by', *dict(sort)}
+    query = [(k, v) for k, v in parse_qsl(url.query, keep_blank_values=True) if k not in keys]
+    return url._replace(query=urlencode(query + sort + [('page', number)])).geturl()
 
 
-async def cycle(db, sources, bot, chat, client, discount, minimum):
-    results = await asyncio.gather(*(fetch() for fetch in sources.values()), return_exceptions=True)
-    batch = []
-    for name, result in zip(sources, results):
-        if isinstance(result, Exception):
-            logging.error('%s: %s %s', name, type(result).__name__, getattr(result, 'status', ''))
-        else:
-            logging.info('%s: %d объявлений после фильтрации', name, len(result))
-            batch.extend(result)
-    for ad, typical in deals(db, batch, discount, minimum):
+async def scan(base, submit, *, background=False):
+    for number in (range(1, 6) if background else (1,)):
+        try:
+            batch = await asyncio.to_thread(fetch_lalafo, page_url(base, number))
+        except Exception as exc:
+            logging.error('Lalafo, страница %d: %s', number, type(exc).__name__)
+            continue
+        logging.info('Lalafo, страница %d: %d объявлений', number, len(batch))
+        submit(batch, background=background)
+
+
+async def periodic(seconds, job):
+    while True:
+        start = time.monotonic()
+        try:
+            await job()
+        except Exception as exc:
+            logging.error('Ошибка цикла: %s', type(exc).__name__)
+        await asyncio.sleep(max(1, seconds - (time.monotonic() - start)))
+
+
+def subscribe(client, channel, submit):
+    async def on_message(event):
+        ad = telegram(event.message, channel)
+        if ad:
+            submit([ad])
+
+    client.add_event_handler(on_message, events.NewMessage(chats=channel))
+    return on_message
+
+
+async def deliver(db, bot, chat, client, discount, minimum):
+    for ad, typical in deals(db, [], discount, minimum):
         try:
             await send(bot, chat, client, ad, typical)
         except Exception as exc:
@@ -106,7 +150,7 @@ async def cycle(db, sources, bot, chat, client, discount, minimum):
 
 async def main():
     load_dotenv()
-    interval = int(os.getenv('INTERVAL', '120'))
+    interval = int(os.getenv('INTERVAL', '120')) if os.getenv('TRENDS_URL') else 120
     discount = int(os.getenv('DISCOUNT', '25'))
     minimum = int(os.getenv('MIN_PEERS', '5'))
     if not (60 <= interval <= 180 and 25 <= discount <= 30 and minimum >= 1):
@@ -118,14 +162,8 @@ async def main():
         bot = await stack.enter_async_context(Bot(os.environ['BOT_TOKEN']))
         http = await stack.enter_async_context(aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(total=25), trust_env=True))
-        sources = {}
-        page = os.getenv('LALAFO_PAGE')
-        lala = os.getenv('LALAFO_JSON_URL')
-        if page or lala:
-            sources['Lalafo'] = lambda: asyncio.to_thread(fetch_lalafo, page or lala)
+        base = os.getenv('LALAFO_PAGE') or os.getenv('LALAFO_JSON_URL')
         trends = os.getenv('TRENDS_URL')
-        if trends:
-            sources['Trends'] = lambda: web(http, 'trends', trends)
         channel = (os.getenv('TG_CHANNEL') or '').rstrip('/').split('/')[-1].lstrip('@')
         client = None
         if channel:
@@ -133,15 +171,43 @@ async def main():
                 raise SystemExit('Укажите TG_API_ID и TG_API_HASH для Telethon')
             client = await stack.enter_async_context(TelegramClient(
                 'reader', int(os.environ['TG_API_ID']), os.environ['TG_API_HASH']))
-            sources['Telegram'] = lambda: messages(client, channel)
-        if not sources:
+        if not (base or trends or channel):
             raise SystemExit('Настройте хотя бы один источник')
         db = database('ads.sqlite')
         stack.callback(db.close)
-        while True:
-            start = time.monotonic()
-            await cycle(db, sources, bot, chat, client, discount, minimum)
-            await asyncio.sleep(max(1, interval - (time.monotonic()-start)))
+        ready = asyncio.Event()
+
+        def submit(batch, *, background=False):
+            record(db, batch, background=background)
+            if not background:
+                ready.set()
+
+        async def refresh():
+            await scan(base, submit, background=True)
+            ready.set()  # Recheck pending candidates after the initial price sample.
+
+        async def check_trends():
+            submit(await web(http, 'trends', trends))
+
+        async def notifications():
+            while True:
+                ready.clear()
+                await deliver(db, bot, chat, client, discount, minimum)
+                try:
+                    await asyncio.wait_for(ready.wait(), timeout=30)
+                except TimeoutError:
+                    pass  # Retry failed deliveries even if the channel is quiet.
+
+        if client:
+            handler = subscribe(client, channel, submit)
+            stack.callback(client.remove_event_handler, handler)
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(notifications())
+            if base:
+                tasks.create_task(periodic(30, lambda: scan(base, submit)))
+                tasks.create_task(periodic(1800, refresh))
+            if trends:
+                tasks.create_task(periodic(interval, check_trends))
 
 
 if __name__ == '__main__':

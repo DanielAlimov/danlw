@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from bot import cycle, database, deals
+from bot import database, deals, deliver, record, scan, subscribe
 from listings import parse, telegram
 
 
@@ -51,11 +51,11 @@ class Tests(unittest.IsolatedAsyncioTestCase):
     async def test_retry_and_restart(self, sleep):
         bot = AsyncMock()
         bot.send_photo.side_effect = [TimeoutError(), None]
-        sources = {'lalafo':AsyncMock(return_value=ads()*2)}
         with tempfile.TemporaryDirectory() as directory:
             for _ in range(3):
                 db = database(directory+'/db')
-                await cycle(db, sources, bot, '1', None, 25, 5)
+                record(db, ads()*2)
+                await deliver(db, bot, '1', None, 25, 5)
                 self.assertEqual(db.execute('select count(*) from ads').fetchone()[0], 6)
                 db.close()
         self.assertEqual(bot.send_photo.await_count, 2)
@@ -96,3 +96,43 @@ class LalafoTests(unittest.TestCase):
             with self.assertLogs(level='ERROR') as log:
                 self.assertEqual(list(parse('lalafo', self.page, body)), [])
             self.assertIn(message, log.output[0])
+
+
+class MonitoringTests(unittest.IsolatedAsyncioTestCase):
+    @patch('bot.fetch_lalafo')
+    async def test_fast_and_background(self, fetch):
+        from urllib.parse import urlsplit, parse_qs
+        db = database(':memory:')
+        self.addCleanup(db.close)
+        base = 'https://lalafo.kg/test?page=8&sort_by=old&city=1'
+        batch = ads()
+        fetch.return_value = batch
+
+        def submit(items, **kwargs):
+            record(db, items, **kwargs)
+
+        await scan(base, submit, background=True)
+        queries = [parse_qs(urlsplit(c.args[0]).query) for c in fetch.call_args_list]
+        self.assertEqual([q['page'][0] for q in queries], list('12345'))
+        self.assertEqual(list(deals(db, [], 25, 5)), [])
+        batch[1].price = 45000
+        record(db, batch, background=True)
+        fetch.reset_mock()
+        fetch.return_value = batch[:1]
+        await scan(base, submit)
+        fetch.assert_called_once_with('https://lalafo.kg/test?city=1&sort_by=newest&page=1')
+        self.assertEqual(list(deals(db, [], 25, 5)), [(batch[0], 41000)])
+
+    async def test_channel_event(self):
+        from unittest.mock import Mock
+        from telethon import events
+        client, submit = Mock(), Mock()
+        subscribe(client, 'phones', submit)
+        handler, builder = client.add_event_handler.call_args.args
+        self.assertIsInstance(builder, events.NewMessage)
+        self.assertEqual(builder.chats, 'phones')
+        msg = SimpleNamespace(id=15, photo=False, date=datetime.now(timezone.utc),
+                              raw_text='iPhone 14 Pro Max — 30 000 сом')
+        await handler(SimpleNamespace(message=msg))
+        self.assertEqual(submit.call_args.args[0][0].url, 'https://t.me/phones/15')
+        client.iter_messages.assert_not_called()
